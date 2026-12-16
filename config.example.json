@@ -1,0 +1,11 @@
+{
+  "_comment": "Скопируйте в config.json рядом с агентом или запустите install — он создаст его сам",
+  "base_url": "http://127.0.0.1:11434/v1",
+  "model": "qwen2.5:7b",
+  "num_ctx": 4096,
+  "temperature": 0.3,
+  "workspace": "~/Domovyonok-workspace",
+  "tools_enabled": true,
+  "max_tool_rounds": 8,
+  "timeout": 180
+}
