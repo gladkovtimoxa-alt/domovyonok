@@ -56,7 +56,179 @@ DEFAULT_CONFIG = {
     "timeout": 180,
 }
 
-# ---------------------------------------------------------------- утилиты
+# ---------------------------------------------------------------- авто-настройка по железу
+
+MODEL_POOL = ["qwen2.5:0.5b", "qwen2.5:1.5b", "qwen2.5:3b",
+              "qwen2.5:7b", "qwen2.5:14b", "qwen2.5:32b"]
+
+
+def hw_ram_gb():
+    total, _used = _ram_info()
+    return total or 0.0
+
+
+def hw_cpu_name():
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["wmic", "cpu", "get", "name"], capture_output=True, text=True, timeout=15)
+            lines = [l.strip() for l in out.stdout.splitlines() if l.strip() and "Name" not in l]
+            if lines:
+                return lines[0]
+        if Path("/proc/cpuinfo").exists():
+            for line in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+                if "model name" in line.lower():
+                    return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return platform.processor() or platform.machine() or "неизвестен"
+
+
+def hw_gpu_name():
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["wmic", "path", "win32_VideoController", "get", "name"],
+                                 capture_output=True, text=True, timeout=15)
+            lines = [l.strip() for l in out.stdout.splitlines() if l.strip() and "Name" not in l]
+            if lines:
+                return "; ".join(dict.fromkeys(lines))
+        else:
+            out = subprocess.run(["lspci"], capture_output=True, text=True, timeout=15)
+            gpus = [l for l in out.stdout.splitlines() if "VGA" in l or "3D" in l]
+            if gpus:
+                return "; ".join(g.split(":", 2)[-1].strip() for g in gpus)
+    except Exception:
+        pass
+    return ""
+
+
+def pick_model(ram_gb, has_gpu):
+    """Оптимальная модель под железо. Не привязана к одному варианту:
+    при недоступности агент переберёт MODEL_POOL и выберет ближайшую."""
+    if ram_gb < 4:
+        return "qwen2.5:0.5b", "ОЗУ < 4 ГБ — микро-модель"
+    if ram_gb < 8:
+        return "qwen2.5:1.5b", "ОЗУ 4–8 ГБ — лёгкая модель, быстро на CPU"
+    if ram_gb < 16:
+        return ("qwen2.5:7b" if has_gpu else "qwen2.5:3b"), \
+            "ОЗУ 8–16 ГБ" + (" + GPU → 7B" if has_gpu else " — 3B")
+    if ram_gb < 32:
+        return ("qwen2.5:14b" if has_gpu else "qwen2.5:7b"), \
+            "ОЗУ 16–32 ГБ" + (" + GPU → 14B" if has_gpu else " — 7B")
+    return "qwen2.5:14b", "ОЗУ ≥ 32 ГБ — комфортная зона"
+
+
+def find_ollama():
+    p = shutil.which("ollama")
+    if p:
+        return p
+    la = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        Path(la) / "Programs" / "Ollama" / "ollama.exe",
+        Path(la) / "Ollama" / "ollama.exe",
+        Path("/usr/local/bin/ollama"),
+        Path.home() / ".ollama" / "bin" / "ollama",
+    ]
+    for c in candidates:
+        try:
+            if str(c) and c.exists():
+                return str(c)
+        except OSError:
+            continue
+    return ""
+
+
+def _server_up(cfg):
+    try:
+        with _request(cfg["base_url"].rstrip("/") + "/models", timeout=3) as r:
+            r.read(64)
+        return True
+    except Exception:
+        return False
+
+
+def ensure_backend(cfg, wait=20):
+    """Поднимает `ollama serve`, если сервер недоступен. Молча, само."""
+    if _server_up(cfg):
+        return True
+    ollama = find_ollama()
+    if not ollama:
+        return False
+    try:
+        if os.name == "nt":
+            subprocess.Popen([ollama, "serve"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            subprocess.Popen([ollama, "serve"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        return False
+    for _ in range(wait):
+        time.sleep(1)
+        if _server_up(cfg):
+            log("[i] Сервер Ollama запущен автоматически (%s)" % cfg["base_url"])
+            return True
+    return False
+
+
+def _pool_index(model):
+    base = model.split(":")[0]
+    try:
+        return MODEL_POOL.index(base)
+    except ValueError:
+        return -1
+
+
+def ensure_model(cfg, auto_pull=True):
+    """Гарантирует, что рабочая модель есть на сервере: иначе скачивает
+    согласно железу, а при неудаче переключается на ближайшую доступную."""
+    models = list_models(cfg)
+    if not models:
+        return  # сервер недоступен — не мешаем, ошибки появятся при обращении
+    target = cfg.get("model")
+    if target in models:
+        return
+    ollama = find_ollama()
+    if auto_pull and ollama:
+        log("")
+        log("⬇️  Модели %s нет на сервере — скачиваю автоматически (первый раз может занять время)..." % target)
+        try:
+            rc = subprocess.run([ollama, "pull", target]).returncode
+        except Exception:
+            rc = 1
+        models = list_models(cfg)
+        if rc == 0 and target in models:
+            log("✅ Модель %s готова — всё работает" % target)
+            return
+    # фолбэк: ближайшая доступная модель из пула
+    pool_avail = [m for m in models if _pool_index(m) >= 0]
+    if pool_avail:
+        ti = _pool_index(target)
+        best = min(pool_avail, key=lambda m: abs(_pool_index(m) - ti))
+        log("[!] Модель %s недоступна — переключился на %s (сменить: /model имя)" % (target, best))
+        cfg["model"] = best
+    else:
+        log("[!] Рабочей модели нет. Доступно на сервере: %s. Смените: /model имя"
+            % ", ".join(models[:6]))
+
+
+def ensure_config():
+    """Первый запуск без config.json: создать его по железу."""
+    if CONFIG_PATH.exists():
+        return False
+    ram = hw_ram_gb()
+    gpu = hw_gpu_name()
+    model, why = pick_model(ram, bool(gpu))
+    cfg = dict(DEFAULT_CONFIG)
+    cfg["model"] = model
+    cfg["num_ctx"] = 8192 if ram >= 16 else 4096
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    log("[i] Первый запуск: config.json создан. Модель %s выбрана по железу "
+        "(ОЗУ %.1f ГБ, GPU: %s) — %s" % (model, ram, gpu or "нет", why))
+    return True
+
+
+# ---------------------------------------------------------------- HTTP
 
 def log(msg):
     print(msg, flush=True)
@@ -751,6 +923,7 @@ def main():
     ap.add_argument("--model", help="имя модели (переопределяет config.json)")
     ap.add_argument("--base-url", help="адрес OpenAI-совместимого API")
     ap.add_argument("--no-tools", action="store_true", help="выключить инструменты")
+    ap.add_argument("--no-pull", action="store_true", help="не скачивать модель автоматически")
     ap.add_argument("--yes", "-y", action="store_true", help="не спрашивать подтверждение команд")
     ap.add_argument("--num-ctx", type=int, help="размер контекста")
     ap.add_argument("--temperature", type=float, help="temperature")
@@ -758,12 +931,17 @@ def main():
     ap.add_argument("--version", action="version", version="Домовёнок %s" % VERSION)
     args = ap.parse_args()
 
+    ensure_config()  # первый запуск: конфиг создаётся по железу сам
     overrides = {"model": args.model, "base_url": args.base_url,
                  "num_ctx": args.num_ctx, "temperature": args.temperature}
     if args.no_tools:
         overrides["tools_enabled"] = False
     cfg = load_config(overrides)
     cfg["_auto_yes"] = bool(args.yes)
+
+    # полная автоматика: сервер поднимется сам, модель скачается сама
+    ensure_backend(cfg)
+    ensure_model(cfg, auto_pull=not args.no_pull)
 
     if args.save_config:
         save_config({k: v for k, v in cfg.items() if not k.startswith("_")})
