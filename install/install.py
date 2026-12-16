@@ -32,7 +32,7 @@ CONFIG = ROOT / "agent" / "config.json"
 sys.path.insert(0, str(ROOT / "agent"))
 import domovyonok as dom  # единый источник правды: детекция железа, pick_model, MODEL_POOL
 
-OLLAMA_WIN_URL = "https://ollama.com/download/OllamaSetup.exe"
+OLLAMA_WIN_URL = "https://ollama.com/download/OllamaSetup.exe"  # резерв; основное — dom.install_ollama_auto()
 OLLAMA_LINUX_URL = "https://ollama.com/install.sh"
 
 

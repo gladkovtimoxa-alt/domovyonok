@@ -42,7 +42,7 @@
 ### Linux / macOS
 ```bash
 bash install/install.sh
-./run.sh
+./run-linux.sh
 ```
 
 ### Можно вообще без установщика
@@ -65,9 +65,10 @@ python agent/domovyonok.py --model qwen2.5:3b       # другая модель
 
 ```
 домовёнок/
-├── run.bat / run.sh            — запуск агента
+├── run.bat (Windows) / run-linux.sh (Linux/macOS) — запуск агента
 ├── agent/domovyonok.py         — сам агент (stdlib only)
-├── agent/config.json           — создаётся установщиком
+├── agent/config.json           — создаётся установщиком (в архив НЕ входит)
+├── skills/                     — скилы: инструкции под задачи (агент ставит новые сам)
 ├── install/install.bat|.sh|.py — установка + автовыбор модели
 ├── README.md                  — этот файл
 ├── БЫСТРЫЙ_СТАРТ.md           — 3 шага

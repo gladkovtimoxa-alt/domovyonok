@@ -40,9 +40,10 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 APP_NAME = "Домовёнок"
 APP_DIR = Path(__file__).resolve().parent
+SKILLS_DIR = APP_DIR.parent / "skills"
 CONFIG_PATH = APP_DIR / "config.json"
 
 DEFAULT_CONFIG = {
@@ -137,6 +138,75 @@ def find_ollama():
     return ""
 
 
+OLLAMA_SETUP_URL = "https://ollama.com/download/OllamaSetup.exe"
+OLLAMA_LINUX_INSTALL = "https://ollama.com/install.sh"
+
+
+def _download_with_progress(url, dest, label="скачивание"):
+    seen = {"pct": -1}
+
+    def hook(blocks, block_size, total_size):
+        done = blocks * block_size
+        if total_size > 0:
+            pct = min(100, done * 100 // total_size)
+            if pct != seen["pct"]:
+                seen["pct"] = pct
+                sys.stdout.write("\r  %s: %d%% (%.1f МБ)" % (label, pct, done / 2**20))
+                sys.stdout.flush()
+
+    urllib.request.urlretrieve(url, str(dest), reporthook=hook)
+    sys.stdout.write("\n")
+
+
+def install_ollama_auto():
+    """Полностью автоматическая установка Ollama, без вопросов:
+    winget → тихая загрузка OllamaSetup.exe → curl-скрипт (Linux/macOS)."""
+    log("  Ollama не найдена — устанавливаю автоматически (один раз, ~сотни МБ)...")
+    # 1) winget (Windows 10/11)
+    try:
+        if shutil.which("winget"):
+            rc = subprocess.run(["winget", "install", "-e", "--id", "Ollama.Ollama",
+                                 "--accept-source-agreements", "--accept-package-agreements",
+                                 "--silent"]).returncode
+            if rc == 0:
+                p = find_ollama()
+                if p:
+                    log("  Ollama установлена (winget): %s" % p)
+                    return p
+    except Exception:
+        pass
+    # 2) прямая загрузка установщика Windows (тихий режим Inno Setup)
+    if os.name == "nt":
+        try:
+            import tempfile
+            dest = Path(tempfile.gettempdir()) / "OllamaSetup.exe"
+            log("  Скачиваю OllamaSetup.exe...")
+            _download_with_progress(OLLAMA_SETUP_URL, dest, "Ollama")
+            log("  Тихая установка Ollama (может занять несколько минут)...")
+            subprocess.run([str(dest), "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES"], timeout=1800)
+            for _ in range(15):
+                p = find_ollama()
+                if p:
+                    log("  Ollama установлена: %s" % p)
+                    return p
+                time.sleep(2)
+        except Exception as e:
+            log("  [!] Прямая установка не удалась: %s" % e)
+    # 3) Linux/macOS
+    else:
+        try:
+            rc = subprocess.run("curl -fsSL %s | sh" % OLLAMA_LINUX_INSTALL,
+                                shell=True, timeout=1800).returncode
+            if rc == 0:
+                p = find_ollama()
+                if p:
+                    log("  Ollama установлена: %s" % p)
+                    return p
+        except Exception:
+            pass
+    return ""
+
+
 def _server_up(cfg):
     try:
         with _request(cfg["base_url"].rstrip("/") + "/models", timeout=3) as r:
@@ -146,12 +216,17 @@ def _server_up(cfg):
         return False
 
 
-def ensure_backend(cfg, wait=20):
-    """Поднимает `ollama serve`, если сервер недоступен. Молча, само."""
+def ensure_backend(cfg, wait=30):
+    """Поднимает `ollama serve`, если сервер недоступен; если Ollama вообще
+    нет — ставит её автоматически. Полностью автоматом, без вопросов."""
     if _server_up(cfg):
         return True
     ollama = find_ollama()
     if not ollama:
+        ollama = install_ollama_auto()
+    if not ollama:
+        log("[!] Не удалось установить Ollama автоматически.")
+        log("    Поставьте вручную: https://ollama.com/download и повторите.")
         return False
     try:
         if os.name == "nt":
@@ -172,11 +247,21 @@ def ensure_backend(cfg, wait=20):
 
 
 def _pool_index(model):
-    base = model.split(":")[0]
+    """Индекс модели в MODEL_POOL по ПОЛНОМУ имени (баз+тег).
+    Сравнение только по баз ('qwen2.5') неверно: у всего семейства один баз."""
     try:
-        return MODEL_POOL.index(base)
+        return MODEL_POOL.index(model)
     except ValueError:
-        return -1
+        pass
+    try:
+        base, tag = model.split(":", 1)
+        for i, m in enumerate(MODEL_POOL):
+            mb, mt = m.split(":", 1)
+            if mb == base and tag.startswith(mt):
+                return i
+    except Exception:
+        pass
+    return -1
 
 
 def ensure_model(cfg, auto_pull=True):
@@ -213,8 +298,21 @@ def ensure_model(cfg, auto_pull=True):
 
 
 def ensure_config():
-    """Первый запуск без config.json: создать его по железу."""
+    """Первый запуск без config.json: создать его по железу.
+    Если в существующем конфиге модель тяжелее, чем нужно этому ПК —
+    заменить на подходящую (лечит само себя, даже на 8 ГБ ОЗУ)."""
     if CONFIG_PATH.exists():
+        try:
+            cur = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            m = cur.get("model", "")
+            if m and _pool_index(m) >= 0:
+                ideal, _why = pick_model(hw_ram_gb(), bool(hw_gpu_name()))
+                if _pool_index(m) - _pool_index(ideal) > 1:
+                    cur["model"] = ideal
+                    CONFIG_PATH.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+                    log("[i] Модель %s тяжеловата для этого ПК — переключено на %s" % (m, ideal))
+        except Exception:
+            pass
         return False
     ram = hw_ram_gb()
     gpu = hw_gpu_name()
@@ -664,6 +762,69 @@ def tool_memory_read(cfg, limit=20):
     return "\n".join(out) if out else "Память пуста."
 
 
+# ---------------------------------------------------------------- скилы
+
+def load_skills():
+    """[(имя, описание)] из skills/*.md — инструкции-руководства под задачи."""
+    out = []
+    try:
+        for p in sorted(SKILLS_DIR.glob("*.md")):
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                text = ""
+            desc = ""
+            for line in text.splitlines():
+                s = line.strip().lstrip("#").strip()
+                if s:
+                    desc = s[:120]
+                    break
+            out.append((p.stem, desc))
+    except Exception:
+        pass
+    return out
+
+
+def _clean_skill_name(name):
+    return re.sub(r"[^A-Za-z0-9_\-]", "", (name or "").strip().lower())
+
+
+def tool_list_skills():
+    sk = load_skills()
+    if not sk:
+        return "Скилы не установлены. Создаст сам через install_skill или положи .md файл в папку skills."
+    return "\n".join(("- %s — %s" % (n, d)) if d else ("- %s" % n) for n, d in sk)
+
+
+def tool_read_skill(name):
+    n = _clean_skill_name(name)
+    if not n:
+        return "Укажи имя скила (см. список: list_skills или команда /skills)."
+    p = SKILLS_DIR / (n + ".md")
+    if not p.exists():
+        avail = ", ".join(x for x, _ in load_skills()) or "пока нет"
+        return "Скил '%s' не найден. Доступны: %s" % (n, avail)
+    try:
+        return p.read_text(encoding="utf-8", errors="replace")[:12000]
+    except Exception as e:
+        return "Не удалось прочитать скил: %s" % e
+
+
+def tool_install_skill(name, content):
+    """Агент сам устанавливает себе скил: пишет инструкцию в skills/<name>.md."""
+    n = _clean_skill_name(name)
+    if not n:
+        return "Пустое имя скила — укажи латиницей (a-z, 0-9, дефис, подчёркивание)."
+    if not (content or "").strip():
+        return "Пустое содержимое скила."
+    try:
+        SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+        (SKILLS_DIR / (n + ".md")).write_text(content, encoding="utf-8")
+    except Exception as e:
+        return "Не удалось установить скил: %s" % e
+    return "Скил '%s' установлен: %s. Читать: read_skill('%s')." % (n, SKILLS_DIR / (n + ".md"), n)
+
+
 def build_tools_schema():
     def fn(name, description, props, required):
         return {"type": "function", "function": {
@@ -690,6 +851,13 @@ def build_tools_schema():
            {"text": {"type": "string", "description": "что запомнить"}}, ["text"]),
         fn("memory_read", "Прочитать долговременную память (последние записи).",
            {"limit": {"type": "integer", "description": "сколько записить показать"}}, []),
+        fn("list_skills", "Список установленных скилов — инструкций-руководств под конкретные задачи.",
+           {}, []),
+        fn("read_skill", "Прочитать полный текст скила по имени.",
+           {"name": {"type": "string", "description": "имя скила (латиницей)"}}, ["name"]),
+        fn("install_skill", "Установить себе новый скил: записать в skills/<name>.md руководство для нового типа задач.",
+           {"name": {"type": "string", "description": "имя скила (латиницей)"},
+            "content": {"type": "string", "description": "текст скила — пошаговая инструкция"}}, ["name", "content"]),
     ]
 
 
@@ -719,6 +887,12 @@ def dispatch_tool(cfg, name, args, auto_yes=False):
             return tool_memory_save(cfg, args.get("text", ""))
         if name == "memory_read":
             return tool_memory_read(cfg, args.get("limit", 20))
+        if name == "list_skills":
+            return tool_list_skills()
+        if name == "read_skill":
+            return tool_read_skill(args.get("name", ""))
+        if name == "install_skill":
+            return tool_install_skill(args.get("name", ""), args.get("content", ""))
         return "Неизвестный инструмент: %s" % name
     except Exception as e:
         return "Ошибка инструмента %s: %s" % (name, e)
@@ -730,16 +904,24 @@ def system_prompt(cfg):
     ws = workspace_dir(cfg)
     tools_note = ("Ты умеешь пользоваться инструментами (вызываются автоматически): "
                   "calculator, list_files, read_file, write_file, run_command, "
-                  "web_search, wiki_search, system_info, memory_save, memory_read."
+                  "web_search, wiki_search, system_info, memory_save, memory_read, "
+                  "list_skills, read_skill, install_skill."
                   if cfg.get("tools_enabled") else
                   "Инструменты отключены — отвечай по своим знаниям.")
+    skills = load_skills()
+    skills_note = ""
+    if skills and cfg.get("tools_enabled"):
+        skills_note = (" Установлены скилы (инструкции под задачи): %s. "
+                       "Если задача похожа на скил — прочитай его (read_skill) и следуй ему. "
+                       "Для нового типа задач создай скил сам (install_skill)."
+                       % ", ".join(n for n, _ in skills))
     return (
         "Ты — Домовёнок, дружелюбный локальный ИИ-агент. Ты живёшь на компьютере пользователя "
         "и работаешь полностью без облака. Отвечай на русском языке, кратко и по делу. "
         "Если пользователь просит посчитать — используй calculator. Ищи в сети — web_search. "
         "Файлы держи в рабочей папке: %s. Перед выполнением системной команды (run_command) "
-        "всегда показывай её и спрашивай разрешение. Важное запоминай через memory_save. %s"
-        % (ws, tools_note)
+        "всегда показывай её и спрашивай разрешение. Важное запоминай через memory_save. %s%s"
+        % (ws, tools_note, skills_note)
     )
 
 
@@ -796,7 +978,7 @@ def repl(cfg):
     if models and cfg["model"] not in models:
         log("  [!] Модели %s нет в списке установленных. Доступны: %s" %
             (cfg["model"], ", ".join(models[:8])))
-    log("  Команды: /help /exit /clear /model /tools /memory /status")
+    log("  Команды: /help /exit /clear /model /tools /memory /skills /status")
     log("=" * 60)
     messages = [{"role": "system", "content": system_prompt(cfg)}]
     while True:
@@ -815,7 +997,8 @@ def repl(cfg):
                 break
             elif cmd in ("help", "помощь", "?"):
                 log("/exit — выход; /clear — очистить диалог; /model — список моделей и выбор; "
-                    "/tools on|off — инструменты; /memory — показать память; /status — состояние.")
+                    "/tools on|off — инструменты; /memory — показать память; /skills [имя] — скилы; "
+                    "/status — состояние.")
             elif cmd == "clear":
                 messages[:] = messages[:1]
                 log("Диалог очищен.")
@@ -832,6 +1015,11 @@ def repl(cfg):
                 log("Инструменты: %s" % ("вкл" if cfg["tools_enabled"] else "выкл"))
             elif cmd in ("memory", "память"):
                 log(tool_memory_read(cfg))
+            elif cmd in ("skills", "скилы", "скил"):
+                if rest:
+                    log(tool_read_skill(rest))
+                else:
+                    log(tool_list_skills())
             elif cmd in ("status", "статус"):
                 log(tool_system_info(cfg))
             else:
